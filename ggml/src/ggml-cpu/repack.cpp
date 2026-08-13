@@ -785,7 +785,7 @@ void ggml_gemv_q1_0_8x16_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs,
         for (int l = 0; l < nb; l++) {
             const block_q8_1 * a_ptr = a_ptr_start + l * 4;
 
-            // d1*sum(all quants) of the four sub-blocks. The weights are +-1, so a row's dot
+            // d*sum(all quants) of the four sub-blocks. The weights are +-1, so a row's dot
             // product is 2*sum(quants the set bits select) - sum(all quants), and this second
             // term is the same for all eight rows.
             float suma = 0.0f;
@@ -795,13 +795,14 @@ void ggml_gemv_q1_0_8x16_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs,
                 float sumb = -suma;
 
                 for (int k = 0; k < 4; k++) {
-                    const uint8_t * GGML_RESTRICT bits = &b_ptr[l].qs[j*(QK1_0/8) + k*4];
-                    const int8_t  * GGML_RESTRICT qy   = a_ptr[k].qs;
+                    const uint8_t * GGML_RESTRICT qs = &b_ptr[l].qs[k*32];
+                    const int8_t  * GGML_RESTRICT qy = a_ptr[k].qs;
 
                     int sum1 = 0;
-                    for (int b = 0; b < 4; b++) {
-                        for (int i = 0; i < 8; i++) {
-                            if (bits[b] & (1 << i)) sum1 += qy[b*8 + i];
+                    for (int g = 0; g < 8; g++) {
+                        const uint8_t byte = qs[g*4 + j/2] >> ((j % 2) * 4);
+                        for (int e = 0; e < 4; e++) {
+                            if ((byte >> e) & 1) sum1 += qy[g*4 + e];
                         }
                     }
 
@@ -3578,11 +3579,23 @@ static int repack_q1_0_to_q1_0_8_bl(struct ggml_tensor * t, int interleave_block
 
     for (int b = 0; b < nrow; b += nrows_interleaved) {
         for (int64_t x = 0; x < nblocks; x++) {
+            memset(dst->qs, 0, sizeof(dst->qs));
+
             for (int i = 0; i < nrows_interleaved; i++) {
                 const block_q1_0 * sb = &src[x + i*nblocks];
+
                 dst->d[i] = sb->d;
-                memcpy(&dst->qs[i*sizeof(sb->qs)], sb->qs, sizeof(sb->qs));
+
+                // a source byte covers 8 columns, which is two groups of four
+                for (size_t k = 0; k < sizeof(sb->qs); k++) {
+                    const uint8_t v = sb->qs[k];
+                    const int shift = (i % 2) * 4;
+
+                    dst->qs[(2*k + 0)*4 + i/2] |= (uint8_t) ((v & 0x0F) << shift);
+                    dst->qs[(2*k + 1)*4 + i/2] |= (uint8_t) ((v >>   4) << shift);
+                }
             }
+
             dst++;
         }
         src += nrows_interleaved * nblocks;

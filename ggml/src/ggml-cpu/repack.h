@@ -121,9 +121,10 @@ struct block_iq4_nlx16 {
 };
 
 static_assert(sizeof(block_iq4_nlx16) == 16 * sizeof(ggml_half) + QK4_NL * 8, "wrong iq4_nlx16 block size/padding");
-// eight q1_0 blocks, quants kept row-major: row j owns qs[j*16 .. j*16+15].
-// A q1_0 block holds 128 weights in 16 bytes, so one 32-column strip of a row is a single
-// uint32 of bits. Interleaving the rows any finer would only break that up.
+// eight q1_0 blocks. The 128 columns are cut into 32 groups of four, and a group stores its
+// eight rows as eight nibbles: qs[g*4 + j/2] holds row j's four bits at nibble j%2.
+// Laid out this way, maddubs+madd leave row j's partial sum in int32 lane j, so the kernels
+// never have to reduce horizontally.
 struct block_q1_0x8 {
     ggml_half d[8];
     uint8_t   qs[QK1_0];
