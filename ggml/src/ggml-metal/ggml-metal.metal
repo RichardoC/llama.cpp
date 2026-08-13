@@ -122,13 +122,14 @@ void dequantize_bf16_t4(device const bfloat4 * src, short il, thread type4 & reg
 
 template <typename type4x4>
 void dequantize_q1_0(device const block_q1_0 * xb, short il, thread type4x4 & reg) {
-    device const uint8_t * qs = xb->qs;
     const float d = xb->d;
     const float neg_d = -d;
 
-    const int byte_offset = il * 2;  // il*16 bits = il*2 bytes
-    const uint8_t b0 = qs[byte_offset];
-    const uint8_t b1 = qs[byte_offset + 1];
+    // il*2 is even and a block is 18 bytes, so the 16 bits come in one load
+    device const ushort * qs = (device const ushort *) (xb->qs + il*2);
+    const ushort bits = qs[0];
+    const uint8_t b0 = bits & 0xFF;
+    const uint8_t b1 = bits >> 8;
 
     float4x4 reg_f;
 
@@ -157,15 +158,15 @@ template <typename type4>
 void dequantize_q1_0_t4(device const block_q1_0 * xb, short il, thread type4 & reg) {
     const float d = xb->d;
     const float neg_d = -d;
-    const int base = il * 4;
-    const uint8_t byte = xb->qs[base / 8];
-    const int s = base % 8;
+
+    // il selects a nibble: one shift, then constant masks
+    const uint8_t byte = xb->qs[il/2] >> ((il%2)*4);
 
     float4 reg_f;
-    reg_f[0] = select(neg_d, d, bool((byte >> (s    )) & 1));
-    reg_f[1] = select(neg_d, d, bool((byte >> (s + 1)) & 1));
-    reg_f[2] = select(neg_d, d, bool((byte >> (s + 2)) & 1));
-    reg_f[3] = select(neg_d, d, bool((byte >> (s + 3)) & 1));
+    reg_f[0] = select(neg_d, d, bool(byte & 0x1));
+    reg_f[1] = select(neg_d, d, bool(byte & 0x2));
+    reg_f[2] = select(neg_d, d, bool(byte & 0x4));
+    reg_f[3] = select(neg_d, d, bool(byte & 0x8));
 
     reg = (type4) reg_f;
 }
@@ -3330,33 +3331,20 @@ kernel void kernel_group_norm_f32(
     }
 }
 
-// Q1_0 dot product: dot = d * (2 * Σ(yl[i] where bit=1) - sumy)
-inline float block_q_n_dot_y(device const block_q1_0 * qb_curr, float sumy, thread float * yl, int il) {
-    device const uint8_t * qs = qb_curr->qs + il / 8;
-    const uint8_t b0 = qs[0];
-    const uint8_t b1 = qs[1];
+// Q1_0 dot product: dot = d * (2 * Sum(yl[i] where bit=1) - sumy)
+inline float block_q_n_dot_y(device const block_q1_0 * qb_curr, float sumy, thread float4 * yl, int il) {
+    // il/8 is always even and a block is 18 bytes, so the 16 bits come in one load
+    device const ushort * qs = (device const ushort *) (qb_curr->qs + il/8);
+    const ushort bits = qs[0];
 
-    float acc = 0.0f;
+    float4 acc;
 
-    acc += select(0.0f, yl[ 0], bool(b0 & 0x01));
-    acc += select(0.0f, yl[ 1], bool(b0 & 0x02));
-    acc += select(0.0f, yl[ 2], bool(b0 & 0x04));
-    acc += select(0.0f, yl[ 3], bool(b0 & 0x08));
-    acc += select(0.0f, yl[ 4], bool(b0 & 0x10));
-    acc += select(0.0f, yl[ 5], bool(b0 & 0x20));
-    acc += select(0.0f, yl[ 6], bool(b0 & 0x40));
-    acc += select(0.0f, yl[ 7], bool(b0 & 0x80));
+    acc  = select(float4(0.0f), yl[0], bool4(bits & 0x0001, bits & 0x0002, bits & 0x0004, bits & 0x0008));
+    acc += select(float4(0.0f), yl[1], bool4(bits & 0x0010, bits & 0x0020, bits & 0x0040, bits & 0x0080));
+    acc += select(float4(0.0f), yl[2], bool4(bits & 0x0100, bits & 0x0200, bits & 0x0400, bits & 0x0800));
+    acc += select(float4(0.0f), yl[3], bool4(bits & 0x1000, bits & 0x2000, bits & 0x4000, bits & 0x8000));
 
-    acc += select(0.0f, yl[ 8], bool(b1 & 0x01));
-    acc += select(0.0f, yl[ 9], bool(b1 & 0x02));
-    acc += select(0.0f, yl[10], bool(b1 & 0x04));
-    acc += select(0.0f, yl[11], bool(b1 & 0x08));
-    acc += select(0.0f, yl[12], bool(b1 & 0x10));
-    acc += select(0.0f, yl[13], bool(b1 & 0x20));
-    acc += select(0.0f, yl[14], bool(b1 & 0x40));
-    acc += select(0.0f, yl[15], bool(b1 & 0x80));
-
-    return qb_curr->d * (2.0f * acc - sumy);
+    return qb_curr->d * (2.0f*((acc[0] + acc[1]) + (acc[2] + acc[3])) - sumy);
 }
 
 // Q2_0 dot: d * (sum_lo(y) + 2*sum_hi(y) - sumy) via per-bit conditional adds
@@ -3665,7 +3653,7 @@ void kernel_mul_mv_q1_0_f32_impl(
         ax[row] = (device const block_q1_0 *) ((device char *) src0 + offset0);
     }
 
-    float yl[16];
+    float4 yl[4];
     float sumf[nr0] = {0.f};
 
     const short ix = (tiisg/8);
@@ -3674,12 +3662,15 @@ void kernel_mul_mv_q1_0_f32_impl(
     device const float * yb = y + ix*QK1_0 + il;
 
     for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/8) {
-        float sumy = 0.f;
+        device const float4 * y4 = (device const float4 *) yb;
 
-        FOR_UNROLL (short i = 0; i < 16; i++) {
-            yl[i] = yb[i];
-            sumy += yb[i];
-        }
+        yl[0] = y4[0];
+        yl[1] = y4[1];
+        yl[2] = y4[2];
+        yl[3] = y4[3];
+
+        const float4 sy = (yl[0] + yl[1]) + (yl[2] + yl[3]);
+        const float  sumy = (sy[0] + sy[1]) + (sy[2] + sy[3]);
 
         FOR_UNROLL (short row = 0; row < nr0; row++) {
             sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy, yl, il);
