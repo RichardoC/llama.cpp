@@ -4712,7 +4712,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
 #endif
 
     if (cur->type == GGML_TYPE_Q1_0) {
-        if (ggml_cpu_has_avx2()) {
+        if (ggml_cpu_has_avx2() || (ggml_cpu_has_neon() && ggml_cpu_has_dotprod())) {
             if (cur->ne[1] % 8 == 0) {
                 return &q1_0_8x16_q8_1;
             }
