@@ -1462,6 +1462,19 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
         1, 2, 4, 8, 16, 32, 64, (char) -128, 1, 2, 4, 8, 16, 32, 64, (char) -128, \
         1, 2, 4, 8, 16, 32, 64, (char) -128, 1, 2, 4, 8, 16, 32, 64, (char) -128)
 
+// Accumulate a 32-way 0/1-weight x int8-activation dot. Uses vpdpbusd where VNNI exists.
+// The non-VNNI path deliberately takes the caller's hoisted ones vector: letting
+// mul_sum_us8_pairs_acc_int32x8 build its own put a vpbroadcastw back in the innermost loop and
+// measured ~10% of token generation.
+static inline __m256i q1_0_dot_acc(__m256i acc, __m256i b01, __m256i yv, __m256i ones_16) {
+#if (defined(__AVX512VNNI__) && defined(__AVX512VL__)) || defined(__AVXVNNI__)
+    UNUSED(ones_16);
+    return mul_sum_us8_pairs_acc_int32x8(acc, b01, yv);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(b01, yv), ones_16));
+#endif
+}
+
 static inline __m256i q1_0_bits_to_01(const void * GGML_RESTRICT bits, __m256i byte_shuf, __m256i bit_masks, __m256i ones_8) {
     const __m256i m = _mm256_set1_epi32(*(const int *) bits);
     return _mm256_min_epu8(_mm256_and_si256(_mm256_shuffle_epi8(m, byte_shuf), bit_masks), ones_8);
@@ -1525,7 +1538,7 @@ void ggml_gemv_q1_0_8x16_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const v
                     const __m256i b01 = q1_0_bits_to_01(qs + g*4, byte_shuf, bit_masks, ones_8);
                     const __m256i yv  = _mm256_set1_epi32(*(const int *) (qy + g*4));
 
-                    iacc = _mm256_add_epi32(iacc, _mm256_madd_epi16(_mm256_maddubs_epi16(b01, yv), ones_16));
+                    iacc = q1_0_dot_acc(iacc, b01, yv, ones_16);
                 }
 
                 accb = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc),
@@ -1562,10 +1575,32 @@ void ggml_gemm_q1_0_8x16_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const v
     // plain q8_1 activation rows, so the next column starts one row on
     const size_t a_stride = (size_t) nb * 4;
 
+    // The activation scalars depend on the row group and the block, not on the column group, so
+    // convert them once per row group instead of once per (column group, block). 5 floats per
+    // (row, block): the four sub-block scales, then sum(all quants). 10 KiB covers n up to 16384.
+    float ascale[4][128][5];
+    const bool ascale_cached = nb <= 128;
+
     for (int y = 0; y < nr / 4; y++) {
         const block_q8_1 * a_row[4];
         for (int m = 0; m < 4; m++) {
             a_row[m] = (const block_q8_1 *) vy + (y*4 + m)*a_stride;
+        }
+
+        if (ascale_cached) {
+            for (int m = 0; m < 4; m++) {
+                for (int l = 0; l < nb; l++) {
+                    const block_q8_1 * ab = a_row[m] + l*4;
+                    float suma = 0.0f;
+                    for (int k = 0; k < 4; k++) {
+                        const float d = GGML_CPU_FP16_TO_FP32(ab[k].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d);
+                        const float sk = GGML_CPU_FP16_TO_FP32(ab[k].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.s);
+                        ascale[m][l][k] = 2.0f*d;
+                        suma += sk;
+                    }
+                    ascale[m][l][4] = suma;
+                }
+            }
         }
 
         for (int x = 0; x < nc / ncols_interleaved; x++) {
@@ -1577,7 +1612,7 @@ void ggml_gemm_q1_0_8x16_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const v
             for (int l = 0; l < nb; l++) {
                 __m256 accb[4];
                 for (int m = 0; m < 4; m++) {
-                    accb[m] = _mm256_set1_ps(-q1_0_sum_all(a_row[m] + l*4));
+                    accb[m] = _mm256_set1_ps(-(ascale_cached ? ascale[m][l][4] : q1_0_sum_all(a_row[m] + l*4)));
                 }
 
                 for (int k = 0; k < 4; k++) {
@@ -1594,16 +1629,15 @@ void ggml_gemm_q1_0_8x16_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const v
                         for (int m = 0; m < 4; m++) {
                             const __m256i yv = _mm256_set1_epi32(*(const int *) (a_row[m][l*4 + k].qs + g*4));
 
-                            iacc[m] = _mm256_add_epi32(iacc[m], _mm256_madd_epi16(_mm256_maddubs_epi16(b01, yv), ones_16));
+                            iacc[m] = q1_0_dot_acc(iacc[m], b01, yv, ones_16);
                         }
                     }
 
                     for (int m = 0; m < 4; m++) {
-                        const block_q8_1 * ab = a_row[m] + l*4 + k;
+                        const float ds = ascale_cached ? ascale[m][l][k]
+                            : 2.0f*GGML_CPU_FP16_TO_FP32((a_row[m] + l*4 + k)->GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d);
 
-                        accb[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc[m]),
-                                                  _mm256_set1_ps(2.0f*GGML_CPU_FP16_TO_FP32(ab->GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d)),
-                                                  accb[m]);
+                        accb[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc[m]), _mm256_set1_ps(ds), accb[m]);
                     }
                 }
 
