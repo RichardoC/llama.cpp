@@ -8,6 +8,7 @@
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
 #include "traits.h"
+#include "quants.h"
 
 #include "arch-fallback.h"
 
@@ -325,6 +326,18 @@ template <> void ggml_quantize_mat_t<8, GGML_TYPE_Q8_0>(const float * GGML_RESTR
     assert(nrow == 4);
     UNUSED(nrow);
     ggml_quantize_mat_q8_0_4x8(x, vy, n_per_row);
+}
+
+template <> void ggml_quantize_mat_t<16, GGML_TYPE_Q8_1>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t nrow, int64_t n_per_row) {
+    assert(nrow == 4);
+    UNUSED(nrow);
+    // q1_0 reads 32 columns of one row at a time, so it wants plain q8_1 rows. Interleaving the
+    // activations across rows would split those strips up. This keeps the gemm and the gemv
+    // (which gets its rows from from_float) on the same layout.
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q8_1, n_per_row);
+    for (int64_t r = 0; r < 4; r++) {
+        quantize_row_q8_1(x + r*n_per_row, (char *) vy + r*row_size, n_per_row);
+    }
 }
 
 template <> void ggml_quantize_mat_t<4, GGML_TYPE_Q8_K>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t nrow, int64_t n_per_row) {
@@ -750,6 +763,76 @@ static void ggml_gemm_q5_K_NxM_q8_K_generic_impl(int                        n,
 }
 
 extern "C" {
+
+void ggml_gemv_q1_0_8x16_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK1_0;
+    const int ncols_interleaved = 8;
+
+    assert (n % QK1_0 == 0);
+    assert (nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const block_q8_1 * a_ptr_start = (const block_q8_1 *) vy;
+
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_q1_0x8 * b_ptr = (const block_q1_0x8 *) vx + x * nb;
+
+        float sumf[8];
+        for (int j = 0; j < ncols_interleaved; j++) sumf[j] = 0.0f;
+
+        for (int l = 0; l < nb; l++) {
+            const block_q8_1 * a_ptr = a_ptr_start + l * 4;
+
+            // d1*sum(all quants) of the four sub-blocks. The weights are +-1, so a row's dot
+            // product is 2*sum(quants the set bits select) - sum(all quants), and this second
+            // term is the same for all eight rows.
+            float suma = 0.0f;
+            for (int k = 0; k < 4; k++) suma += GGML_CPU_FP16_TO_FP32(a_ptr[k].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.s);
+
+            for (int j = 0; j < ncols_interleaved; j++) {
+                float sumb = -suma;
+
+                for (int k = 0; k < 4; k++) {
+                    const uint8_t * GGML_RESTRICT bits = &b_ptr[l].qs[j*(QK1_0/8) + k*4];
+                    const int8_t  * GGML_RESTRICT qy   = a_ptr[k].qs;
+
+                    int sum1 = 0;
+                    for (int b = 0; b < 4; b++) {
+                        for (int i = 0; i < 8; i++) {
+                            if (bits[b] & (1 << i)) sum1 += qy[b*8 + i];
+                        }
+                    }
+
+                    sumb += 2.0f*GGML_CPU_FP16_TO_FP32(a_ptr[k].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d)*sum1;
+                }
+
+                sumf[j] += sumb * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]);
+            }
+        }
+
+        for (int j = 0; j < ncols_interleaved; j++) s[x * ncols_interleaved + j] = sumf[j];
+    }
+}
+
+void ggml_gemm_q1_0_8x16_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK1_0;
+    const int ncols_interleaved = 8;
+
+    assert (n % QK1_0 == 0);
+    assert (nc % ncols_interleaved == 0);
+    assert (nr % 4 == 0);
+
+    // the activations are plain q8_1 rows, so column y starts one row size in
+    const size_t a_stride = (size_t) nb * 4;
+
+    for (int y = 0; y < nr; y++) {
+        const block_q8_1 * a_ptr_start = (const block_q8_1 *) vy + y * a_stride;
+
+        ggml_gemv_q1_0_8x16_q8_1_generic(n, s + y*bs, bs, vx, (const void *) a_ptr_start, 1, nc);
+    }
+}
 
 void ggml_gemv_q4_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     const int qk = QK8_0;
@@ -3477,6 +3560,36 @@ static int repack_q4_0_to_q4_0_8_bl(struct ggml_tensor * t, int interleave_block
     GGML_UNUSED(data_size);
 }
 
+static int repack_q1_0_to_q1_0_8_bl(struct ggml_tensor * t, int interleave_block, const void * GGML_RESTRICT data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_Q1_0);
+    GGML_ASSERT(interleave_block == 16);
+    constexpr int nrows_interleaved = 8;
+
+    block_q1_0x8 * dst = (block_q1_0x8 *) t->data;
+    const block_q1_0 * src = (const block_q1_0 *) data;
+    int nrow = ggml_nrows(t);
+    int nblocks = t->ne[0] / QK1_0;
+
+    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q1_0));
+
+    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK1_0 != 0) {
+        return -1;
+    }
+
+    for (int b = 0; b < nrow; b += nrows_interleaved) {
+        for (int64_t x = 0; x < nblocks; x++) {
+            for (int i = 0; i < nrows_interleaved; i++) {
+                const block_q1_0 * sb = &src[x + i*nblocks];
+                dst->d[i] = sb->d;
+                memcpy(&dst->qs[i*sizeof(sb->qs)], sb->qs, sizeof(sb->qs));
+            }
+            dst++;
+        }
+        src += nrows_interleaved * nblocks;
+    }
+    return 0;
+}
+
 static int repack_q8_0_to_q8_0_4_bl(struct ggml_tensor *       t,
                                     int                        interleave_block,
                                     const void * GGML_RESTRICT data,
@@ -3865,6 +3978,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS>
 int repack(struct ggml_tensor *, const void *, size_t);
 
 // TODO: generalise.
+template <> int repack<block_q1_0, 16, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_q1_0_to_q1_0_8_bl(t, 16, data, data_size);
+}
+
 template <> int repack<block_q4_0, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q4_0_to_q4_0_4_bl(t, 4, data, data_size);
 }
@@ -3959,6 +4076,10 @@ template <> int repack<block_q2_K, 1, 16>(struct ggml_tensor * t, const void * d
 // gemv
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE>
 void gemv(int, float *, size_t, const void *, const void *, int, int);
+
+template <> void gemv<block_q1_0, 16, 8, GGML_TYPE_Q8_1>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_q1_0_8x16_q8_1(n, s, bs, vx, vy, nr, nc);
+}
 
 template <> void gemv<block_q4_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q4_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
@@ -4056,6 +4177,10 @@ template <> void gemv<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 // gemm
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE>
 void gemm(int, float *, size_t, const void *, const void *, int, int);
+
+template <> void gemm<block_q1_0, 16, 8, GGML_TYPE_Q8_1>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q1_0_8x16_q8_1(n, s, bs, vx, vy, nr, nc);
+}
 
 template <> void gemm<block_q4_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q4_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
@@ -4526,6 +4651,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
+    // instance for Q1
+    static const ggml::cpu::repack::tensor_traits<block_q1_0, 16, 8, GGML_TYPE_Q8_1> q1_0_8x16_q8_1;
+
     // instance for Q4
     static const ggml::cpu::repack::tensor_traits<block_q4_0, 4, 4, GGML_TYPE_Q8_0> q4_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q4_0, 8, 4, GGML_TYPE_Q8_0> q4_0_4x8_q8_0;
@@ -4570,6 +4698,14 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<block_q2_K, 1, 16, GGML_TYPE_Q8_K> q2_K_16x1_q8_K;
 #endif
 
+    if (cur->type == GGML_TYPE_Q1_0) {
+        if (ggml_cpu_has_avx2()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &q1_0_8x16_q8_1;
+            }
+        }
+        return nullptr;
+    }
     if (cur->type == GGML_TYPE_Q4_0) {
         if (ggml_cpu_has_avx2() || (ggml_cpu_has_sve() && ggml_cpu_has_matmul_int8() && ggml_cpu_get_sve_cnt() == QK8_0)) {
             if (cur->ne[1] % 8 == 0) {

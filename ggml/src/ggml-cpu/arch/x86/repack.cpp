@@ -1445,6 +1445,174 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
 
 #endif // defined(__AVX2__) || defined(__AVX512F__)
 
+#if defined(__AVX2__)
+// q1_0 weights are +-1, so a dot product is 2*sum(quants the set bits select) - sum(all quants).
+// block_q8_1 carries d*sum(all quants) in .s, which leaves only the "select and add" part for the
+// kernel - and that is one maddubs against 0/1 weight bytes, with no conditional negate needed.
+static inline __m256i q1_0_bits_to_01(const void * GGML_RESTRICT bits, __m256i byte_shuf, __m256i bit_masks, __m256i ones_8) {
+    const __m256i m = _mm256_set1_epi32(*(const int *) bits);
+    return _mm256_min_epu8(_mm256_and_si256(_mm256_shuffle_epi8(m, byte_shuf), bit_masks), ones_8);
+}
+
+// eight vectors of eight int32 -> one vector holding the eight row sums
+static inline __m256i q1_0_hsum_8x8_epi32(const __m256i * GGML_RESTRICT p) {
+    const __m256i h0 = _mm256_hadd_epi32(p[0], p[1]);
+    const __m256i h1 = _mm256_hadd_epi32(p[2], p[3]);
+    const __m256i h2 = _mm256_hadd_epi32(p[4], p[5]);
+    const __m256i h3 = _mm256_hadd_epi32(p[6], p[7]);
+    const __m256i g0 = _mm256_hadd_epi32(h0, h1);
+    const __m256i g1 = _mm256_hadd_epi32(h2, h3);
+    return _mm256_add_epi32(_mm256_permute2x128_si256(g0, g1, 0x20),
+                            _mm256_permute2x128_si256(g0, g1, 0x31));
+}
+
+#define Q1_0_BYTE_SHUF _mm256_setr_epi8( \
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, \
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3)
+
+#define Q1_0_BIT_MASKS _mm256_setr_epi8( \
+        1, 2, 4, 8, 16, 32, 64, (char) -128, 1, 2, 4, 8, 16, 32, 64, (char) -128, \
+        1, 2, 4, 8, 16, 32, 64, (char) -128, 1, 2, 4, 8, 16, 32, 64, (char) -128)
+
+// sum of d*sum(all quants) over the four q8_1 sub-blocks of one q1_0 block
+static inline float q1_0_sum_all(const block_q8_1 * GGML_RESTRICT a) {
+    return GGML_CPU_FP16_TO_FP32(a[0].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.s) + GGML_CPU_FP16_TO_FP32(a[1].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.s) +
+           GGML_CPU_FP16_TO_FP32(a[2].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.s) + GGML_CPU_FP16_TO_FP32(a[3].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.s);
+}
+#endif // defined(__AVX2__)
+
+void ggml_gemv_q1_0_8x16_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK1_0;
+    const int ncols_interleaved = 8;
+
+    assert (n % QK1_0 == 0);
+    assert (nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+#if defined(__AVX2__)
+    const __m256i byte_shuf = Q1_0_BYTE_SHUF;
+    const __m256i bit_masks = Q1_0_BIT_MASKS;
+    const __m256i ones_8    = _mm256_set1_epi8(1);
+    const __m256i ones_16   = _mm256_set1_epi16(1);
+
+    const block_q8_1 * a_ptr_start = (const block_q8_1 *) vy;
+
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_q1_0x8 * b_ptr = (const block_q1_0x8 *) vx + x * nb;
+
+        __m256 acc = _mm256_setzero_ps();
+
+        for (int l = 0; l < nb; l++) {
+            const block_q8_1 * a_ptr = a_ptr_start + l * 4;
+
+            // seed with the -sum(all quants) half, which all eight rows share
+            __m256 accb = _mm256_set1_ps(-q1_0_sum_all(a_ptr));
+
+            for (int k = 0; k < 4; k++) {
+                const __m256i qy = _mm256_loadu_si256((const __m256i *) a_ptr[k].qs);
+                const uint8_t * GGML_RESTRICT qs = b_ptr[l].qs + k*4;
+
+                __m256i p[8];
+                for (int j = 0; j < ncols_interleaved; j++) {
+                    const __m256i b01 = q1_0_bits_to_01(qs + j*(QK1_0/8), byte_shuf, bit_masks, ones_8);
+                    p[j] = _mm256_madd_epi16(_mm256_maddubs_epi16(b01, qy), ones_16);
+                }
+
+                accb = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1_0_hsum_8x8_epi32(p)),
+                                       _mm256_set1_ps(2.0f*GGML_CPU_FP16_TO_FP32(a_ptr[k].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d)), accb);
+            }
+
+            acc = _mm256_fmadd_ps(GGML_F32Cx8_LOAD(b_ptr[l].d), accb, acc);
+        }
+
+        _mm256_storeu_ps(s + x*ncols_interleaved, acc);
+    }
+
+    return;
+#endif
+
+    ggml_gemv_q1_0_8x16_q8_1_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q1_0_8x16_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK1_0;
+    const int ncols_interleaved = 8;
+
+    assert (n % QK1_0 == 0);
+    assert (nc % ncols_interleaved == 0);
+    assert (nr % 4 == 0);
+
+#if defined(__AVX2__)
+    const __m256i byte_shuf = Q1_0_BYTE_SHUF;
+    const __m256i bit_masks = Q1_0_BIT_MASKS;
+    const __m256i ones_8    = _mm256_set1_epi8(1);
+    const __m256i ones_16   = _mm256_set1_epi16(1);
+
+    // plain q8_1 activation rows, so the next column starts one row on
+    const size_t a_stride = (size_t) nb * 4;
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_1 * a_row[4];
+        for (int m = 0; m < 4; m++) {
+            a_row[m] = (const block_q8_1 *) vy + (y*4 + m)*a_stride;
+        }
+
+        for (int x = 0; x < nc / ncols_interleaved; x++) {
+            const block_q1_0x8 * b_ptr = (const block_q1_0x8 *) vx + x * nb;
+
+            __m256 acc[4];
+            for (int m = 0; m < 4; m++) acc[m] = _mm256_setzero_ps();
+
+            for (int l = 0; l < nb; l++) {
+                __m256 accb[4];
+                for (int m = 0; m < 4; m++) {
+                    accb[m] = _mm256_set1_ps(-q1_0_sum_all(a_row[m] + l*4));
+                }
+
+                for (int k = 0; k < 4; k++) {
+                    const uint8_t * GGML_RESTRICT qs = b_ptr[l].qs + k*4;
+
+                    // expand the eight rows' bits once and reuse them for all four columns.
+                    // This is what the plain vec_dot cannot do: it redoes the expansion per column.
+                    __m256i b01[8];
+                    for (int j = 0; j < ncols_interleaved; j++) {
+                        b01[j] = q1_0_bits_to_01(qs + j*(QK1_0/8), byte_shuf, bit_masks, ones_8);
+                    }
+
+                    for (int m = 0; m < 4; m++) {
+                        const block_q8_1 * ab = a_row[m] + l*4 + k;
+                        const __m256i qy = _mm256_loadu_si256((const __m256i *) ab->qs);
+
+                        __m256i p[8];
+                        for (int j = 0; j < ncols_interleaved; j++) {
+                            p[j] = _mm256_madd_epi16(_mm256_maddubs_epi16(b01[j], qy), ones_16);
+                        }
+
+                        accb[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1_0_hsum_8x8_epi32(p)),
+                                                  _mm256_set1_ps(2.0f*GGML_CPU_FP16_TO_FP32(ab->GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d)), accb[m]);
+                    }
+                }
+
+                const __m256 d0 = GGML_F32Cx8_LOAD(b_ptr[l].d);
+                for (int m = 0; m < 4; m++) {
+                    acc[m] = _mm256_fmadd_ps(d0, accb[m], acc[m]);
+                }
+            }
+
+            for (int m = 0; m < 4; m++) {
+                _mm256_storeu_ps(s + (y*4 + m)*bs + x*ncols_interleaved, acc[m]);
+            }
+        }
+    }
+
+    return;
+#endif
+
+    ggml_gemm_q1_0_8x16_q8_1_generic(n, s, bs, vx, vy, nr, nc);
+}
+
 void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__AVX2__) || defined(__AVX512F__)
     {

@@ -35,6 +35,8 @@
 #define ggml_vec_dot_iq4_nl_q8_0_generic ggml_vec_dot_iq4_nl_q8_0
 #define ggml_vec_dot_iq4_xs_q8_K_generic ggml_vec_dot_iq4_xs_q8_K
 // repack.cpp
+#define ggml_gemv_q1_0_8x16_q8_1_generic ggml_gemv_q1_0_8x16_q8_1
+#define ggml_gemm_q1_0_8x16_q8_1_generic ggml_gemm_q1_0_8x16_q8_1
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_0_4x8_generic ggml_quantize_mat_q8_0_4x8
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
@@ -73,6 +75,8 @@
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
 #elif defined(__aarch64__) || defined(__arm__) || defined(_M_ARM) || defined(_M_ARM64)
 // repack.cpp
+#define ggml_gemv_q1_0_8x16_q8_1_generic ggml_gemv_q1_0_8x16_q8_1
+#define ggml_gemm_q1_0_8x16_q8_1_generic ggml_gemm_q1_0_8x16_q8_1
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
 #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8
 #define ggml_gemv_iq4_nl_8x8_q8_0_generic ggml_gemv_iq4_nl_8x8_q8_0
@@ -120,6 +124,8 @@
 #define ggml_vec_dot_tq2_0_q8_K_generic ggml_vec_dot_tq2_0_q8_K
 #define ggml_vec_dot_iq1_m_q8_K_generic ggml_vec_dot_iq1_m_q8_K
 // repack.cpp
+#define ggml_gemv_q1_0_8x16_q8_1_generic ggml_gemv_q1_0_8x16_q8_1
+#define ggml_gemm_q1_0_8x16_q8_1_generic ggml_gemm_q1_0_8x16_q8_1
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_0_4x8_generic ggml_quantize_mat_q8_0_4x8
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
@@ -167,6 +173,8 @@
 #define ggml_vec_dot_q1_0_q8_0_generic ggml_vec_dot_q1_0_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
 // repack.cpp
+#define ggml_gemv_q1_0_8x16_q8_1_generic ggml_gemv_q1_0_8x16_q8_1
+#define ggml_gemm_q1_0_8x16_q8_1_generic ggml_gemm_q1_0_8x16_q8_1
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_0_4x8_generic ggml_quantize_mat_q8_0_4x8
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
@@ -208,6 +216,8 @@
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
 // repack.cpp
+#define ggml_gemv_q1_0_8x16_q8_1_generic ggml_gemv_q1_0_8x16_q8_1
+#define ggml_gemm_q1_0_8x16_q8_1_generic ggml_gemm_q1_0_8x16_q8_1
 #define ggml_quantize_mat_q8_0_4x1_generic ggml_quantize_mat_q8_0_4x1
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_K_4x1_generic ggml_quantize_mat_q8_K_4x1
@@ -260,6 +270,8 @@
 #define ggml_vec_dot_iq1_s_q8_K_generic ggml_vec_dot_iq1_s_q8_K
 #define ggml_vec_dot_iq1_m_q8_K_generic ggml_vec_dot_iq1_m_q8_K
 // repack.cpp
+#define ggml_gemv_q1_0_8x16_q8_1_generic ggml_gemv_q1_0_8x16_q8_1
+#define ggml_gemm_q1_0_8x16_q8_1_generic ggml_gemm_q1_0_8x16_q8_1
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_0_4x8_generic ggml_quantize_mat_q8_0_4x8
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
@@ -314,6 +326,8 @@
 #define ggml_vec_dot_q1_0_q8_0_generic ggml_vec_dot_q1_0_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
 // repack.cpp
+#define ggml_gemv_q1_0_8x16_q8_1_generic ggml_gemv_q1_0_8x16_q8_1
+#define ggml_gemm_q1_0_8x16_q8_1_generic ggml_gemm_q1_0_8x16_q8_1
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_0_4x8_generic ggml_quantize_mat_q8_0_4x8
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
