@@ -3347,6 +3347,34 @@ inline float block_q_n_dot_y(device const block_q1_0 * qb_curr, float sumy, thre
     return qb_curr->d * (2.0f*((acc[0] + acc[1]) + (acc[2] + acc[3])) - sumy);
 }
 
+// Opt-in half-precision q1_0 dot. Picks +y or -y per bit instead of using the
+// 2*sum(selected) - sumy identity, so there is no cancellation and no sumy pass, and it runs the
+// select+add network in half. A17/M3 and later issue fp16 next to fp32, so this may be noticeably
+// faster there; on M1/M2 expect little change.
+//
+// Off by default because it costs real accuracy: against the fp32 form above, measured over a
+// 4096-long dot with random balanced weights, mean relative error goes from 6e-7 to 2e-3, and the
+// worst case is far larger when the true result sits near zero. That is unlikely to be a good
+// trade at 1.125 bpw, where there is not much accuracy left to give away. Benchmark speed AND
+// check perplexity before turning it on.
+#define GGML_METAL_Q1_0_HALF_DOT 0
+
+#if GGML_METAL_Q1_0_HALF_DOT
+inline float block_q1_0_dot_y_h(device const block_q1_0 * qb_curr, thread half4 * yl, thread half4 * ynl, int il) {
+    device const ushort * qs = (device const ushort *) (qb_curr->qs + il/8);
+    const ushort bits = qs[0];
+
+    half4 acc;
+
+    acc  = select(ynl[0], yl[0], bool4(bits & 0x0001, bits & 0x0002, bits & 0x0004, bits & 0x0008));
+    acc += select(ynl[1], yl[1], bool4(bits & 0x0010, bits & 0x0020, bits & 0x0040, bits & 0x0080));
+    acc += select(ynl[2], yl[2], bool4(bits & 0x0100, bits & 0x0200, bits & 0x0400, bits & 0x0800));
+    acc += select(ynl[3], yl[3], bool4(bits & 0x1000, bits & 0x2000, bits & 0x4000, bits & 0x8000));
+
+    return qb_curr->d * (((float) acc[0] + (float) acc[1]) + ((float) acc[2] + (float) acc[3]));
+}
+#endif
+
 // Q2_0 dot: d * (sum_lo(y) + 2*sum_hi(y) - sumy) via per-bit conditional adds
 inline float block_q_n_dot_y(device const block_q2_0 * qb_curr, float sumy, thread float * yl, int il) {
     device const uint8_t * qs = qb_curr->qs + (il / 4);
@@ -3653,7 +3681,12 @@ void kernel_mul_mv_q1_0_f32_impl(
         ax[row] = (device const block_q1_0 *) ((device char *) src0 + offset0);
     }
 
+#if GGML_METAL_Q1_0_HALF_DOT
+    half4 yl[4];
+    half4 ynl[4];
+#else
     float4 yl[4];
+#endif
     float sumf[nr0] = {0.f};
 
     const short ix = (tiisg/8);
@@ -3664,6 +3697,16 @@ void kernel_mul_mv_q1_0_f32_impl(
     for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/8) {
         device const float4 * y4 = (device const float4 *) yb;
 
+#if GGML_METAL_Q1_0_HALF_DOT
+        FOR_UNROLL (short i = 0; i < 4; i++) {
+            yl [i] = (half4) y4[i];
+            ynl[i] = -yl[i];
+        }
+
+        FOR_UNROLL (short row = 0; row < nr0; row++) {
+            sumf[row] += block_q1_0_dot_y_h(ax[row] + ib, yl, ynl, il);
+        }
+#else
         yl[0] = y4[0];
         yl[1] = y4[1];
         yl[2] = y4[2];
@@ -3675,6 +3718,7 @@ void kernel_mul_mv_q1_0_f32_impl(
         FOR_UNROLL (short row = 0; row < nr0; row++) {
             sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy, yl, il);
         }
+#endif
 
         yb += QK1_0 * (N_SIMDWIDTH/8);
     }

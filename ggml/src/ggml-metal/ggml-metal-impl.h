@@ -21,6 +21,9 @@
 //
 // TODO: for optimal performance, become function of the device and work size
 
+// q1_0 carries only 1.125 bits per weight, so its mul_mv is short on memory traffic and long on
+// bit unpacking. That makes N_R0 (how many rows share one activation load) the knob that matters.
+// 8/2 is untuned - it was taken from q2_0. Worth sweeping {4,8,16} x {2,4} on real hardware.
 #define N_R0_Q1_0 8
 #define N_SG_Q1_0 2
 
